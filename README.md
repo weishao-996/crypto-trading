@@ -90,6 +90,65 @@ python -m live_trading.live_paper_trading --loop --proxy http://127.0.0.1:7892 -
 
 启动后打开 `http://localhost:8080` 可查看监控面板。
 
+## Mac 一键部署
+
+项目已提供 `setup.sh` 和 `start.sh`，在 MacBook 上打开终端即可一键拉取并运行。
+
+### 1. 一键安装
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/weishao-996/crypto-trading/main/setup.sh | bash
+```
+
+或手动执行：
+
+```bash
+git clone git@github.com:weishao-996/crypto-trading.git ~/workspace/crypto-trading
+cd ~/workspace/crypto-trading
+./setup.sh
+```
+
+`setup.sh` 会自动完成：
+- 克隆仓库到 `~/workspace/crypto-trading`
+- 创建 Python 虚拟环境 `.venv`
+- 安装 `requirements.txt` 依赖
+- 生成 `.env` 模板文件
+
+### 2. 配置 OKX 模拟盘 API
+
+编辑生成的 `.env` 文件：
+
+```bash
+nano ~/workspace/crypto-trading/.env
+```
+
+填入你的 OKX 模拟盘 API 密钥：
+
+```env
+OKX_API_KEY=你的Key
+OKX_SECRET=你的Secret
+OKX_PASSPHRASE=你的Passphrase
+OKX_PROXY=http://127.0.0.1:7890  # 如果需要代理
+```
+
+### 3. 一键运行
+
+```bash
+cd ~/workspace/crypto-trading
+
+# 干跑模式（默认， safest，只出信号不下单）
+./start.sh
+
+# OKX 模拟盘自动交易
+./start.sh paper
+
+# 持续循环监控
+./start.sh loop
+
+# 回测
+./start.sh backtest
+```
+
 ## 配置说明
 
 主要配置在 `config.py`：
