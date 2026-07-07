@@ -24,21 +24,18 @@ echo "==> Installing dependencies..."
 pip install --upgrade pip
 pip install -r requirements.txt
 
-echo "==> Creating .env template..."
+echo "==> Creating .env from template..."
 if [ ! -f .env ]; then
-    cat > .env <<EOF
-OKX_API_KEY=your_key_here
-OKX_SECRET=your_secret_here
-OKX_PASSPHRASE=your_passphrase_here
-# OKX_PROXY=http://127.0.0.1:7890
-EOF
-    echo "Created .env template. Please edit it with your OKX demo API credentials."
+    cp .env.example .env
+    echo "Created .env from .env.example"
+    echo "IMPORTANT: Please edit .env with your OKX demo API credentials before running."
 fi
 
 echo ""
 echo "==> Setup complete!"
 echo "Next steps:"
-echo "  1. Edit $PROJECT_DIR/.env with your OKX demo API credentials"
+echo "  1. Edit .env with your OKX demo API credentials:"
+echo "     nano $PROJECT_DIR/.env"
 echo "  2. Run: cd $PROJECT_DIR && ./start.sh"
 echo ""
 echo "Usage:"

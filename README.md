@@ -116,10 +116,11 @@ cd ~/workspace/crypto-trading
 
 ### 2. 配置 OKX 模拟盘 API
 
-编辑生成的 `.env` 文件：
+`setup.sh` 已经自动从 `.env.example` 复制了一份 `.env` 文件。`.env` 是隐藏文件，在 Finder 中默认看不到，建议用终端编辑：
 
 ```bash
-nano ~/workspace/crypto-trading/.env
+cd ~/workspace/crypto-trading
+nano .env
 ```
 
 填入你的 OKX 模拟盘 API 密钥：
@@ -130,6 +131,14 @@ OKX_SECRET=你的Secret
 OKX_PASSPHRASE=你的Passphrase
 OKX_PROXY=http://127.0.0.1:7890  # 如果需要代理
 ```
+
+保存：`Ctrl+O` 回车，退出：`Ctrl+X`。
+
+> 如果 `setup.sh` 没有生成 `.env`，手动复制：
+> ```bash
+> cp .env.example .env
+> nano .env
+> ```
 
 ### 3. 一键运行
 
