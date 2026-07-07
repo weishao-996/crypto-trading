@@ -1,0 +1,47 @@
+# API keys and secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Reports and generated data (optional)
+reports/*.png
+reports/*.json
+reports/*.csv
+
+# Live trading runtime state
+live_trading/trading_state.json
+live_trading/trade_history.csv.bak*
+
+# Claude / local session data
+.claude/
+
+# Logs
+*.log
+
+# Temporary download caches
+.binance_temp/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Large model artifacts (optional - uncomment if you don't want to track models)
+# models/*.pkl
+# models/*.json
