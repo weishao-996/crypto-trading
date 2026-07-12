@@ -26,9 +26,11 @@ class TradeRecorder:
         'open_time', 'close_time',
         'open_price', 'close_price',
         'position_size_lots', 'position_size_coin', 'notional_usdt',
-        'profit_loss', 'profit_loss_pct',
+        'profit_loss', 'profit_loss_pct', 'realized_pnl',
+        'fee', 'funding_fee',
         'open_reason', 'close_reason',
         'status', 'grid_id',
+        'open_order_id', 'close_order_id',
     ]
 
     def __init__(self, csv_path: str, contract_size: float, symbol: str):
@@ -84,7 +86,8 @@ class TradeRecorder:
                     open_price: float,
                     position_size_lots: int,
                     open_reason: str,
-                    grid_id: Optional[str] = None) -> Optional[str]:
+                    grid_id: Optional[str] = None,
+                    open_order_id: Optional[str] = None) -> Optional[str]:
         """
         记录一次开仓，返回 trade_id
         """
@@ -111,10 +114,15 @@ class TradeRecorder:
                 'notional_usdt': f"{notional_usdt:.6f}",
                 'profit_loss': '',
                 'profit_loss_pct': '',
+                'realized_pnl': '',
+                'fee': '',
+                'funding_fee': '',
                 'open_reason': open_reason,
                 'close_reason': '',
                 'status': 'open',
                 'grid_id': grid_id or '',
+                'open_order_id': open_order_id or '',
+                'close_order_id': '',
             }
 
             with self._lock:
@@ -133,7 +141,11 @@ class TradeRecorder:
                      trade_id: str,
                      close_price: float,
                      close_reason: str,
-                     pnl: Optional[float] = None) -> bool:
+                     pnl: Optional[float] = None,
+                     fee: Optional[float] = None,
+                     funding_fee: Optional[float] = None,
+                     realized_pnl: Optional[float] = None,
+                     close_order_id: Optional[str] = None) -> bool:
         """
         记录一次平仓。如果传入 pnl 则直接使用，否则根据 open/close 价格自动计算。
         """
@@ -141,37 +153,132 @@ class TradeRecorder:
             with self._lock:
                 rows = self._read_rows()
                 for row in rows:
-                    if row.get('trade_id') == trade_id and row.get('status') == 'open':
-                        direction = row.get('direction', 'long')
-                        lots = int(row.get('position_size_lots', 0))
-                        open_price = float(row.get('open_price', 0))
-                        close_price_val = float(close_price)
+                    if row.get('trade_id') != trade_id:
+                        continue
 
-                        if pnl is None:
-                            multiplier = 1.0 if direction == 'long' else -1.0
-                            pnl_val = (close_price_val - open_price) * lots * self.contract_size * multiplier
-                        else:
-                            pnl_val = float(pnl)
-
-                        notional = lots * self.contract_size * open_price
-                        pnl_pct = pnl_val / notional if notional != 0 else 0.0
-
-                        row['close_time'] = datetime.now().isoformat()
-                        row['close_price'] = f"{close_price_val:.6f}"
-                        row['profit_loss'] = f"{pnl_val:.6f}"
-                        row['profit_loss_pct'] = f"{pnl_pct:.6f}"
-                        row['close_reason'] = close_reason
-                        row['status'] = 'closed'
-
-                        self._write_rows(rows)
-                        print(f"[交易记录] 平仓记录: {trade_id} | {close_reason} | PnL: {pnl_val:.2f} USDT ({pnl_pct:.2%})")
+                    # 已平仓：补充 fee / realized_pnl / close_order_id，避免重复覆盖已有价格
+                    if row.get('status') == 'closed':
+                        if close_order_id and not row.get('close_order_id'):
+                            row['close_order_id'] = close_order_id
+                        updated = False
+                        if fee is not None and not row.get('fee'):
+                            row['fee'] = f"{float(fee):.6f}"
+                            updated = True
+                        if funding_fee is not None and not row.get('funding_fee'):
+                            row['funding_fee'] = f"{float(funding_fee):.6f}"
+                            updated = True
+                        if realized_pnl is not None and not row.get('realized_pnl'):
+                            row['realized_pnl'] = f"{float(realized_pnl):.6f}"
+                            updated = True
+                        if updated or close_order_id:
+                            self._write_rows(rows)
+                            print(f"[交易记录] 补充平仓记录: {trade_id} | Fee: {fee} | Realized: {realized_pnl}")
                         return True
+
+                    if row.get('status') != 'open':
+                        continue
+
+                    direction = row.get('direction', 'long')
+                    lots = int(row.get('position_size_lots', 0))
+                    open_price = float(row.get('open_price', 0))
+                    close_price_val = float(close_price)
+
+                    if pnl is None:
+                        multiplier = 1.0 if direction == 'long' else -1.0
+                        pnl_val = (close_price_val - open_price) * lots * self.contract_size * multiplier
+                    else:
+                        pnl_val = float(pnl)
+
+                    notional = lots * self.contract_size * open_price
+                    pnl_pct = pnl_val / notional if notional != 0 else 0.0
+
+                    # 如果提供了 OKX 推送的已实现盈亏，优先记录
+                    realized_val = float(realized_pnl) if realized_pnl is not None else pnl_val
+                    fee_val = float(fee) if fee is not None else None
+                    funding_val = float(funding_fee) if funding_fee is not None else None
+
+                    row['close_time'] = datetime.now().isoformat()
+                    row['close_price'] = f"{close_price_val:.6f}"
+                    row['profit_loss'] = f"{pnl_val:.6f}"
+                    row['profit_loss_pct'] = f"{pnl_pct:.6f}"
+                    row['realized_pnl'] = f"{realized_val:.6f}"
+                    if fee_val is not None:
+                        row['fee'] = f"{fee_val:.6f}"
+                    if funding_val is not None:
+                        row['funding_fee'] = f"{funding_val:.6f}"
+                    row['close_reason'] = close_reason
+                    row['status'] = 'closed'
+                    if close_order_id:
+                        row['close_order_id'] = close_order_id
+
+                    self._write_rows(rows)
+                    print(f"[交易记录] 平仓记录: {trade_id} | {close_reason} | PnL: {pnl_val:.2f} USDT ({pnl_pct:.2%}) | Fee: {fee_val if fee_val is not None else '-'} USDT")
+                    return True
 
                 print(f"[交易记录] 未找到待平仓记录: {trade_id}")
                 return False
         except Exception as e:
             print(f"[交易记录] 记录平仓失败: {e}")
             return False
+
+    def update_open_fill(self,
+                         trade_id: str,
+                         avg_px: Optional[float] = None,
+                         fee: Optional[float] = None,
+                         funding_fee: Optional[float] = None,
+                         open_order_id: Optional[str] = None) -> bool:
+        """
+        根据 WebSocket 成交推送更新开仓记录的实际成交价、手续费、订单ID。
+        """
+        try:
+            with self._lock:
+                rows = self._read_rows()
+                for row in rows:
+                    if row.get('trade_id') == trade_id and row.get('status') == 'open':
+                        if avg_px is not None:
+                            row['open_price'] = f"{float(avg_px):.6f}"
+                            # 同步更新名义价值和仓位币数，保证 notional 与实际成交一致
+                            lots = int(row.get('position_size_lots', 0))
+                            contract_size = self.contract_size
+                            row['position_size_coin'] = f"{lots * contract_size:.6f}"
+                            row['notional_usdt'] = f"{lots * contract_size * float(avg_px):.6f}"
+                        if fee is not None:
+                            row['fee'] = f"{float(fee):.6f}"
+                        if funding_fee is not None:
+                            row['funding_fee'] = f"{float(funding_fee):.6f}"
+                        if open_order_id:
+                            row['open_order_id'] = open_order_id
+                        self._write_rows(rows)
+                        print(f"[交易记录] 更新开仓成交: {trade_id} | 均价: {avg_px} | Fee: {fee}")
+                        return True
+                print(f"[交易记录] 未找到待更新开仓记录: {trade_id}")
+                return False
+        except Exception as e:
+            print(f"[交易记录] 更新开仓成交失败: {e}")
+            return False
+
+    def record_close_fill(self,
+                          trade_id: str,
+                          close_price: float,
+                          close_reason: str,
+                          pnl: Optional[float] = None,
+                          fee: Optional[float] = None,
+                          funding_fee: Optional[float] = None,
+                          realized_pnl: Optional[float] = None,
+                          close_order_id: Optional[str] = None) -> bool:
+        """
+        根据 WebSocket 平仓成交推送记录平仓（兼容 record_close 的增强版）。
+        """
+        return self.record_close(
+            trade_id=trade_id,
+            close_price=close_price,
+            close_reason=close_reason,
+            pnl=pnl,
+            fee=fee,
+            funding_fee=funding_fee,
+            realized_pnl=realized_pnl,
+            close_order_id=close_order_id,
+        )
 
     def find_open_trade(self,
                         strategy: Optional[str] = None,

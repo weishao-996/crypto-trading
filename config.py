@@ -130,10 +130,20 @@ GRID_CONFIG = {
 }
 
 # ========== ML Configuration ==========
+# 标签生成参数：必须与回测执行逻辑（RISK_CONFIG）保持一致
 ML_CONFIG = {
-    'forward_bars': 12,            # 未来观察窗口 (12根4H = 2天)
-    'take_profit_pct': 0.05,       # 标签定义：达到5%收益视为好开仓点
-    'max_drawdown_pct': 0.03,      # 标签定义：允许最大3%回撤
+    'forward_bars': {              # 按周期区分的未来观察窗口
+        '1h': 24,                  # 1H：约1个交易日
+        'h4': 8,                   # 4H：约32小时
+        'daily': 4,                # 日线：约4个交易日
+    },
+    # 与回测执行参数一致，避免标签与执行错配
+    'take_profit_pct': RISK_CONFIG['take_profit_pct'],          # 0.02
+    'stop_loss_pct': RISK_CONFIG['stop_loss_pct'],              # 0.02
+    'trailing_activation': RISK_CONFIG['trailing_activation'],  # 0.01
+    'trailing_stop_pct': RISK_CONFIG['trailing_stop_pct'],      # 0.03
+    # 是否在标签生成中模拟移动止盈（True=完全对齐 check_exit + basic trailing）
+    'use_trailing_stop_in_labels': True,
     'prob_threshold': 0.6,         # ML开仓概率阈值
     'model_dir': 'models',         # 模型保存目录
 }

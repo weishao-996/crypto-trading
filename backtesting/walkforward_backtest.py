@@ -38,7 +38,7 @@ from core.indicators import (
     add_trend_structure_column,
 )
 from core.trailing_stop import TrailingStopEngine
-from config import STRATEGY_PARAMS, RISK_CONFIG, DATA_PREFIX, ASSET
+from config import STRATEGY_PARAMS, RISK_CONFIG, DATA_PREFIX, ASSET, ML_CONFIG
 from core.paths import MODEL_DIR, REPORT_DIR
 
 
@@ -48,13 +48,6 @@ FEE_RATE = RISK_CONFIG['fee_rate']
 SLIPPAGE = RISK_CONFIG['slippage']
 CONTRACT_SIZE = RISK_CONFIG['contract_size']
 USE_TREND_FILTER = True
-
-# Label parameters per timeframe (must match training scripts)
-LABEL_CONFIG = {
-    '1h':    {'forward_bars': 24, 'take_profit_pct': 0.015, 'max_drawdown_pct': 0.04},
-    'h4':    {'forward_bars': 8,  'take_profit_pct': 0.04,  'max_drawdown_pct': 0.06},
-    'daily': {'forward_bars': 4,  'take_profit_pct': 0.04,  'max_drawdown_pct': 0.06},
-}
 
 RANDOM_STATE = 42
 
@@ -98,7 +91,6 @@ def load_data(base_timeframe: str = '1h') -> Tuple[pd.DataFrame, pd.DataFrame, p
 def build_dataset(w: pd.DataFrame, d: pd.DataFrame, h: pd.DataFrame,
                   base_timeframe: str = '1h') -> pd.DataFrame:
     """Build features + labels aligned to base timeframe."""
-    cfg = LABEL_CONFIG[base_timeframe]
     engineer = FeatureEngineer(
         ema_period=STRATEGY_PARAMS['ema_fast_period'],
         ma_period=STRATEGY_PARAMS['ma_slow_period']
@@ -106,12 +98,16 @@ def build_dataset(w: pd.DataFrame, d: pd.DataFrame, h: pd.DataFrame,
 
     features = engineer.build_features(w, d, h, base_timeframe=base_timeframe)
 
-    # Generate labels on the base timeframe price data
+    # Generate labels on the base timeframe price data using centralized config
+    forward_bars = ML_CONFIG['forward_bars'][base_timeframe]
     labeled = FeatureEngineer.generate_labels(
         h,
-        forward_bars=cfg['forward_bars'],
-        take_profit_pct=cfg['take_profit_pct'],
-        max_drawdown_pct=cfg['max_drawdown_pct'],
+        forward_bars=forward_bars,
+        take_profit_pct=ML_CONFIG['take_profit_pct'],
+        stop_loss_pct=ML_CONFIG['stop_loss_pct'],
+        trailing_activation=ML_CONFIG['trailing_activation'],
+        trailing_stop_pct=ML_CONFIG['trailing_stop_pct'],
+        use_trailing_stop=ML_CONFIG['use_trailing_stop_in_labels'],
         base_timeframe=base_timeframe
     )
 

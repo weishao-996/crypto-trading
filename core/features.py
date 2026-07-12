@@ -411,19 +411,33 @@ class FeatureEngineer:
 
     @staticmethod
     def generate_labels(h4_df: pd.DataFrame,
-                        forward_bars: int = 12,
-                        take_profit_pct: float = 0.05,
-                        max_drawdown_pct: float = 0.03,
+                        forward_bars: int = 8,
+                        take_profit_pct: float = 0.02,
+                        stop_loss_pct: float = 0.02,
+                        trailing_activation: float = 0.01,
+                        trailing_stop_pct: float = 0.03,
+                        use_trailing_stop: bool = True,
                         base_timeframe: str = 'h4') -> pd.DataFrame:
         """
         生成分类标签
 
+        当 use_trailing_stop=True 时，逐根 K 线模拟回测的 check_exit() 逻辑：
+          1. 固定止损（优先）
+          2. 固定止盈
+          3. 移动止盈：浮盈 >= trailing_activation 后，从极端价回撤 >= trailing_stop_pct 触发
+        只有"先触及止盈"的样本才标记为 1。
+
+        当 use_trailing_stop=False 时，使用原来的向量化极值检查（向后兼容）。
+
         Args:
-            h4_df: 价格数据 (可以是4H或日线)
+            h4_df: 价格数据 (可以是4H、1H或日线)
             forward_bars: 未来观察窗口
-            take_profit_pct: 达到此收益视为好开仓点
-            max_drawdown_pct: 允许的最大回撤
-            base_timeframe: 主轴周期 ('h4' 或 'daily')
+            take_profit_pct: 固定止盈百分比
+            stop_loss_pct: 固定止损百分比（回测 check_exit 中的 stop_loss_pct）
+            trailing_activation: 移动止盈激活阈值
+            trailing_stop_pct: 移动止盈回撤百分比
+            use_trailing_stop: 是否模拟移动止盈逻辑
+            base_timeframe: 主轴周期 ('1h' / 'h4' / 'daily')
 
         Returns:
             DataFrame with 'label_long' and 'label_short' columns
@@ -434,24 +448,91 @@ class FeatureEngineer:
         labels_long = np.zeros(n)
         labels_short = np.zeros(n)
 
-        for i in range(n - forward_bars):
-            entry_price = df['close'].iloc[i]
-            future = df.iloc[i+1:i+1+forward_bars]
+        if not use_trailing_stop:
+            # 向后兼容：基于未来窗口极值的简单标签
+            # 这里用 stop_loss_pct 作为原 max_drawdown_pct 的语义
+            for i in range(n - forward_bars):
+                entry_price = df['close'].iloc[i]
+                future = df.iloc[i + 1:i + 1 + forward_bars]
 
-            max_high = future['high'].max()
-            min_low = future['low'].min()
+                max_high = future['high'].max()
+                min_low = future['low'].min()
 
-            # 做多标签：达到止盈目标且回撤可控
-            long_profit = (max_high - entry_price) / entry_price
-            long_drawdown = (entry_price - min_low) / entry_price
-            if long_profit >= take_profit_pct and long_drawdown <= max_drawdown_pct:
-                labels_long[i] = 1
+                long_profit = (max_high - entry_price) / entry_price
+                long_drawdown = (entry_price - min_low) / entry_price
+                if long_profit >= take_profit_pct and long_drawdown <= stop_loss_pct:
+                    labels_long[i] = 1
 
-            # 做空标签
-            short_profit = (entry_price - min_low) / entry_price
-            short_drawdown = (max_high - entry_price) / entry_price
-            if short_profit >= take_profit_pct and short_drawdown <= max_drawdown_pct:
-                labels_short[i] = 1
+                short_profit = (entry_price - min_low) / entry_price
+                short_drawdown = (max_high - entry_price) / entry_price
+                if short_profit >= take_profit_pct and short_drawdown <= stop_loss_pct:
+                    labels_short[i] = 1
+        else:
+            # 完全模拟回测 exit 逻辑：SL -> TP -> trailing stop
+            prices = df['close'].values
+            highs = df['high'].values
+            lows = df['low'].values
+
+            for i in range(n - forward_bars):
+                entry_price = prices[i]
+                if entry_price <= 0:
+                    continue
+
+                # 多头模拟
+                max_profit_pct_long = 0.0
+                label_long = 0
+                for j in range(i + 1, min(i + 1 + forward_bars, n)):
+                    high = highs[j]
+                    low = lows[j]
+                    close = prices[j]
+
+                    # 1. 固定止损优先
+                    if (entry_price - low) / entry_price >= stop_loss_pct:
+                        break
+
+                    # 2. 固定止盈
+                    if (high - entry_price) / entry_price >= take_profit_pct:
+                        label_long = 1
+                        break
+
+                    # 3. 移动止盈
+                    profit_pct = (high - entry_price) / entry_price
+                    if profit_pct > max_profit_pct_long:
+                        max_profit_pct_long = profit_pct
+
+                    if max_profit_pct_long >= trailing_activation:
+                        current_profit = (close - entry_price) / entry_price
+                        if max_profit_pct_long - current_profit >= trailing_stop_pct:
+                            break
+                labels_long[i] = label_long
+
+                # 空头模拟
+                max_profit_pct_short = 0.0
+                label_short = 0
+                for j in range(i + 1, min(i + 1 + forward_bars, n)):
+                    high = highs[j]
+                    low = lows[j]
+                    close = prices[j]
+
+                    # 1. 固定止损优先
+                    if (high - entry_price) / entry_price >= stop_loss_pct:
+                        break
+
+                    # 2. 固定止盈
+                    if (entry_price - low) / entry_price >= take_profit_pct:
+                        label_short = 1
+                        break
+
+                    # 3. 移动止盈
+                    profit_pct = (entry_price - low) / entry_price
+                    if profit_pct > max_profit_pct_short:
+                        max_profit_pct_short = profit_pct
+
+                    if max_profit_pct_short >= trailing_activation:
+                        current_profit = (entry_price - close) / entry_price
+                        if max_profit_pct_short - current_profit >= trailing_stop_pct:
+                            break
+                labels_short[i] = label_short
 
         df['label_long'] = labels_long
         df['label_short'] = labels_short

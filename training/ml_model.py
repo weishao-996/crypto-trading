@@ -17,6 +17,7 @@ Outputs:
 import os
 import json
 import pickle
+import argparse
 import numpy as np
 import pandas as pd
 from typing import Dict, Tuple, List
@@ -31,21 +32,14 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from core.features import FeatureEngineer
-from config import STRATEGY_PARAMS, DATA_PREFIX, ASSET
+from config import STRATEGY_PARAMS, DATA_PREFIX, ASSET, ML_CONFIG
 from core.paths import MODEL_DIR, REPORT_DIR
 
-# 4H模式参数
-FORWARD_BARS_H4 = 8       # 减少到8根4H = 32小时，降低预测难度
-# 日线模式参数（日线一根 = 6根4H，所以forward_bars相应减少）
-FORWARD_BARS_DAILY = 4   # 4个交易日
-
-TAKE_PROFIT_PCT = 0.04   # 降低到4%，更容易达到，标签更平衡
-MAX_DRAWDOWN_PCT = 0.06  # 放宽回撤容忍到6%，增加正样本数量
 TEST_SIZE = 0.2
 RANDOM_STATE = 42
 
-# 训练配置
-BASE_TIMEFRAME = 'h4'  # 'h4' 或 'daily'
+# 默认训练配置
+BASE_TIMEFRAME = 'h4'  # 'h4' / '1h' / 'daily'
 
 
 def ensure_dirs():
@@ -56,7 +50,7 @@ def ensure_dirs():
 def load_data(weekly_path: str = None,
               daily_path: str = None,
               h4_path: str = None) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """加载历史数据"""
+    """加载历史数据（默认4H）"""
     if weekly_path is None:
         weekly_path = f'{DATA_PREFIX}_weekly.csv'
     if daily_path is None:
@@ -69,9 +63,20 @@ def load_data(weekly_path: str = None,
     return w, d, h
 
 
+def load_data_for_timeframe(base_timeframe: str = 'h4') -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """根据基础周期加载对应数据"""
+    w = pd.read_csv(f'{DATA_PREFIX}_weekly.csv', parse_dates=['timestamp'])
+    d = pd.read_csv(f'{DATA_PREFIX}_daily.csv', parse_dates=['timestamp'])
+    if base_timeframe == '1h':
+        h = pd.read_csv(f'{DATA_PREFIX}_1h.csv', parse_dates=['timestamp'])
+    else:
+        h = pd.read_csv(f'{DATA_PREFIX}_4h.csv', parse_dates=['timestamp'])
+    return w, d, h
+
+
 def build_dataset(weekly_df: pd.DataFrame,
                   daily_df: pd.DataFrame,
-                  h4_df: pd.DataFrame,
+                  base_df: pd.DataFrame,
                   base_timeframe: str = BASE_TIMEFRAME) -> pd.DataFrame:
     """
     构建完整的数据集（特征 + 标签）
@@ -81,21 +86,23 @@ def build_dataset(weekly_df: pd.DataFrame,
         ema_period=STRATEGY_PARAMS['ema_fast_period'],
         ma_period=STRATEGY_PARAMS['ma_slow_period']
     )
-    features = engineer.build_features(weekly_df, daily_df, h4_df, base_timeframe=base_timeframe)
+    features = engineer.build_features(weekly_df, daily_df, base_df, base_timeframe=base_timeframe)
 
     print("[2/4] 生成标签...")
     if base_timeframe == 'daily':
-        forward_bars = FORWARD_BARS_DAILY
         label_df = daily_df
     else:
-        forward_bars = FORWARD_BARS_H4
-        label_df = h4_df
+        label_df = base_df
 
+    forward_bars = ML_CONFIG['forward_bars'][base_timeframe]
     labeled = FeatureEngineer.generate_labels(
         label_df,
         forward_bars=forward_bars,
-        take_profit_pct=TAKE_PROFIT_PCT,
-        max_drawdown_pct=MAX_DRAWDOWN_PCT,
+        take_profit_pct=ML_CONFIG['take_profit_pct'],
+        stop_loss_pct=ML_CONFIG['stop_loss_pct'],
+        trailing_activation=ML_CONFIG['trailing_activation'],
+        trailing_stop_pct=ML_CONFIG['trailing_stop_pct'],
+        use_trailing_stop=ML_CONFIG['use_trailing_stop_in_labels'],
         base_timeframe=base_timeframe
     )
 
@@ -229,20 +236,20 @@ def save_model(model: xgb.XGBClassifier, feature_cols: List[str], model_name: st
     print(f"[{model_name}] Model saved to {model_path}")
 
 
-def train_both_models():
+def train_both_models(base_timeframe: str = BASE_TIMEFRAME):
     """训练做多和做空两个模型"""
     ensure_dirs()
 
     print("=" * 50)
-    print(f"{ASSET} ML Model Training Pipeline")
+    print(f"{ASSET} ML Model Training Pipeline ({base_timeframe})")
     print("=" * 50)
 
     # 加载数据
     print("[0/4] 加载数据...")
-    w, d, h = load_data()
+    w, d, h = load_data_for_timeframe(base_timeframe)
 
     # 构建数据集
-    dataset = build_dataset(w, d, h, base_timeframe=BASE_TIMEFRAME)
+    dataset = build_dataset(w, d, h, base_timeframe=base_timeframe)
 
     # 选择特征
     feature_cols = select_feature_columns(dataset)
@@ -254,10 +261,13 @@ def train_both_models():
 
     report = {
         'training_time': datetime.now().isoformat(),
-        'base_timeframe': BASE_TIMEFRAME,
-        'forward_bars': FORWARD_BARS_DAILY if BASE_TIMEFRAME == 'daily' else FORWARD_BARS_H4,
-        'take_profit_pct': TAKE_PROFIT_PCT,
-        'max_drawdown_pct': MAX_DRAWDOWN_PCT,
+        'base_timeframe': base_timeframe,
+        'forward_bars': ML_CONFIG['forward_bars'][base_timeframe],
+        'take_profit_pct': ML_CONFIG['take_profit_pct'],
+        'stop_loss_pct': ML_CONFIG['stop_loss_pct'],
+        'trailing_activation': ML_CONFIG['trailing_activation'],
+        'trailing_stop_pct': ML_CONFIG['trailing_stop_pct'],
+        'use_trailing_stop_in_labels': ML_CONFIG['use_trailing_stop_in_labels'],
         'feature_count': len(feature_cols),
         'features': feature_cols,
     }
@@ -270,7 +280,7 @@ def train_both_models():
         train_df, test_df, feature_cols, 'label_long', 'LONG'
     )
     long_imp_path = plot_feature_importance(long_model, feature_cols, 'LONG')
-    save_model(long_model, feature_cols, 'LONG', BASE_TIMEFRAME)
+    save_model(long_model, feature_cols, 'LONG', base_timeframe)
     report['long'] = long_metrics
     report['long']['feature_importance_plot'] = long_imp_path
 
@@ -282,7 +292,7 @@ def train_both_models():
         train_df, test_df, feature_cols, 'label_short', 'SHORT'
     )
     short_imp_path = plot_feature_importance(short_model, feature_cols, 'SHORT')
-    save_model(short_model, feature_cols, 'SHORT', BASE_TIMEFRAME)
+    save_model(short_model, feature_cols, 'SHORT', base_timeframe)
     report['short'] = short_metrics
     report['short']['feature_importance_plot'] = short_imp_path
 
@@ -300,4 +310,9 @@ def train_both_models():
 
 
 if __name__ == '__main__':
-    train_both_models()
+    parser = argparse.ArgumentParser(description='Train XGBoost LONG/SHORT models')
+    parser.add_argument('--base-timeframe', type=str, default=BASE_TIMEFRAME,
+                        choices=['1h', 'h4', 'daily'],
+                        help='Base timeframe for training (1h/h4/daily)')
+    args = parser.parse_args()
+    train_both_models(base_timeframe=args.base_timeframe)

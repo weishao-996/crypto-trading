@@ -62,6 +62,7 @@ from core.indicators import (
     evaluate_trend_structure,
     check_ema_pullback,
 )
+from exchange.okx_private_ws import OKXPrivateWSFeed
 from config import RISK_CONFIG as RC, GRID_CONFIG, OKX_INST_ID, DATA_PREFIX, ASSET
 from core.paths import MODEL_DIR, STATE_FILE, GRID_STATE_FILE, TRADE_HISTORY_FILE
 
@@ -88,6 +89,10 @@ PROB_THRESHOLD = 0.65
 DRY_RUN_DEFAULT = True
 MAX_POSITION_USDT: Optional[float] = None  # 单笔最大仓位名义价值（由命令行设置）
 MIN_BALANCE = 50.0  # 账户最小可用余额
+
+# 模型选择（由命令行设置，默认 lr/1h 保持向后兼容）
+MODEL_PREFIX: str = 'lr'
+MODEL_SUFFIX: str = '1h'
 
 # 网格交易全局状态
 _grid_trader: Optional[GridTrader] = None
@@ -406,12 +411,100 @@ def clear_grid_state():
 # 全局止盈引擎实例（由 main 函数初始化）
 _trailing_engine: Optional[TrailingStopEngine] = None
 
+# 全局私有 WebSocket（由 main 初始化）
+_private_ws_feed: Optional[OKXPrivateWSFeed] = None
+
 
 def set_trailing_engine(mode: str, config: Optional[Dict] = None):
     """设置全局止盈引擎模式"""
     global _trailing_engine
     _trailing_engine = TrailingStopEngine(mode=mode, config=config)
     print(f"[止盈引擎] 模式: {mode}, 配置: {config or 'default'}")
+
+
+def _on_order_fill(summary: Dict, fills: List[Dict]):
+    """
+    私有 WebSocket orders 频道成交回调。
+    用 OKX 实际成交价、手续费、pnl 修正 trade_history.csv，保证与模拟盘一致。
+    """
+    global _trade_recorder
+    if not _trade_recorder:
+        return
+
+    ord_id = summary.get('ordId')
+    avg_px = summary.get('avgPx')
+    fee = summary.get('fee')
+    pnl = summary.get('pnl')
+
+    if not ord_id or avg_px is None:
+        return
+
+    state = load_state()
+    open_order_id = state.get('order_id') if state else None
+    close_order_id = state.get('close_order_id') if state else None
+    trade_id = state.get('trade_id') if state else None
+
+    # 1) 开仓成交：更新实际开仓价
+    if ord_id == open_order_id and trade_id:
+        _trade_recorder.update_open_fill(
+            trade_id=trade_id,
+            avg_px=avg_px,
+            fee=fee,
+            open_order_id=ord_id,
+        )
+        # 同步 state 中的入场价，保证移动止盈基于真实成本
+        state['entry_price'] = avg_px
+        save_state(state)
+        return
+
+    # 2) 平仓成交：用实际成交均价、手续费、pnl 记录平仓
+    if ord_id == close_order_id and trade_id:
+        close_reason = state.get('close_reason', 'trend + ws_fill')
+        _trade_recorder.record_close_fill(
+            trade_id=trade_id,
+            close_price=avg_px,
+            close_reason=close_reason,
+            pnl=pnl,
+            fee=fee,
+            close_order_id=ord_id,
+        )
+        # 标记已由 WebSocket 记录，避免 REST 兜底重复覆盖
+        state['ws_close_recorded'] = True
+        save_state(state)
+        return
+
+    # 3) 兜底：未匹配到 state 中的订单ID（如程序重启、网格单等），
+    #    尝试按方向查找最近的趋势记录并补充实际成交价。
+    side = summary.get('side', '')
+    pos_side = summary.get('posSide', '')
+    direction = pos_side if pos_side in ('long', 'short') else ('long' if side == 'buy' else 'short')
+
+    open_trade = _trade_recorder.find_open_trade(strategy='trend', direction=direction)
+    if open_trade and not open_trade.get('open_order_id'):
+        _trade_recorder.update_open_fill(
+            trade_id=open_trade.get('trade_id'),
+            avg_px=avg_px,
+            fee=fee,
+            open_order_id=ord_id,
+        )
+        return
+
+    # 若该订单是平仓且未匹配，尝试更新最近已平仓记录的 close_price/fee/pnl
+    recent = _trade_recorder.get_recent_trades(limit=20)
+    for row in reversed(recent):
+        if (row.get('strategy') == 'trend' and
+                row.get('direction') == direction and
+                row.get('status') == 'closed' and
+                not row.get('close_order_id')):
+            _trade_recorder.record_close_fill(
+                trade_id=row.get('trade_id'),
+                close_price=avg_px,
+                close_reason=row.get('close_reason', 'trend + ws_fill'),
+                pnl=pnl,
+                fee=fee,
+                close_order_id=ord_id,
+            )
+            return
 
 
 def check_trailing_stop(
@@ -1094,6 +1187,13 @@ def close_okx_position(trade: TradeAPI, pos: Dict, dry_run: bool = True,
             return False
 
     if close_success:
+        # 把平仓订单ID持久化，便于 WebSocket 成交回调精确匹配/修正
+        state = load_state()
+        if state:
+            state['close_order_id'] = close_ord_id or ''
+            state['close_reason'] = close_reason
+            save_state(state)
+
         # 如果 trade_id 为空，尝试查找最近的未平仓趋势记录
         actual_trade_id = trade_id
         if _trade_recorder and not actual_trade_id:
@@ -1101,30 +1201,36 @@ def close_okx_position(trade: TradeAPI, pos: Dict, dry_run: bool = True,
             if open_trade:
                 actual_trade_id = open_trade.get('trade_id')
 
-        # 记录平仓
+        # 记录平仓（优先用 WebSocket 回调补充实际成交价/手续费/pnl）
         if _trade_recorder and actual_trade_id:
-            if actual_exit_price is None:
-                # 优先查询平仓订单的成交均价
-                query_ord_id = close_ord_id
-                if not query_ord_id:
-                    state = load_state()
-                    query_ord_id = state.get('order_id') if state else None
-                if query_ord_id and trade:
-                    try:
-                        resp = trade.get_order(instId=INST_ID, ordId=query_ord_id)
-                        if resp.get('code') == '0':
-                            order_data = resp.get('data', [{}])[0]
-                            avg_px = order_data.get('avgPx')
-                            if avg_px:
-                                actual_exit_price = float(avg_px)
-                                print(f"[交易] 平仓订单成交均价: {actual_exit_price:,.2f}")
-                    except Exception as e:
-                        print(f"[交易] 查询平仓订单价格失败: {e}")
-            if actual_exit_price is None:
-                actual_exit_price = get_realtime_price(None)
-            if actual_exit_price is None:
-                actual_exit_price = float(pos.get('avgPx', 0))
-            _trade_recorder.record_close(actual_trade_id, actual_exit_price, close_reason)
+            state = load_state()
+            if state and state.get('ws_close_recorded'):
+                print(f"[交易] WebSocket 已记录平仓，跳过 REST 覆盖: {actual_trade_id}")
+            else:
+                if actual_exit_price is None:
+                    # 优先查询平仓订单的成交均价
+                    query_ord_id = close_ord_id
+                    if not query_ord_id:
+                        query_ord_id = state.get('order_id') if state else None
+                    if query_ord_id and trade:
+                        try:
+                            resp = trade.get_order(instId=INST_ID, ordId=query_ord_id)
+                            if resp.get('code') == '0':
+                                order_data = resp.get('data', [{}])[0]
+                                avg_px = order_data.get('avgPx')
+                                if avg_px:
+                                    actual_exit_price = float(avg_px)
+                                    print(f"[交易] 平仓订单成交均价: {actual_exit_price:,.2f}")
+                        except Exception as e:
+                            print(f"[交易] 查询平仓订单价格失败: {e}")
+                if actual_exit_price is None:
+                    actual_exit_price = get_realtime_price(None)
+                if actual_exit_price is None:
+                    actual_exit_price = float(pos.get('avgPx', 0))
+                _trade_recorder.record_close(
+                    actual_trade_id, actual_exit_price, close_reason,
+                    close_order_id=close_ord_id,
+                )
         if clear_trailing:
             clear_state()
         return True
@@ -1199,8 +1305,8 @@ def run_once(market: MarketAPI, account: Optional[AccountAPI], trade: Optional[T
         h1 = add_indicators(h1)
 
     try:
-        long_artifact, long_features = load_model_and_features('LONG', '1h', 'lr')
-        short_artifact, short_features = load_model_and_features('SHORT', '1h', 'lr')
+        long_artifact, long_features = load_model_and_features('LONG', MODEL_SUFFIX, MODEL_PREFIX)
+        short_artifact, short_features = load_model_and_features('SHORT', MODEL_SUFFIX, MODEL_PREFIX)
     except Exception as e:
         print(f"[致命错误] 模型加载失败: {e}")
         return
@@ -1512,6 +1618,7 @@ def run_once(market: MarketAPI, account: Optional[AccountAPI], trade: Optional[T
                         open_price=current_price,
                         position_size_lots=lots,
                         open_reason=open_reason,
+                        open_order_id=ord_id or '',
                     )
                 save_state({
                     'entry_price': current_price,
@@ -1944,15 +2051,24 @@ def main():
     parser.add_argument('--dashboard-port', type=int, default=8080, help='监控面板端口 (0=不启动)')
     parser.add_argument('--trailing-mode', type=str, default='basic',
                         help='止盈模式: basic/step/atr/partial/fixed_tp/time_decay/breakeven_first')
+    parser.add_argument('--model-prefix', type=str, default='lr',
+                        help='模型文件前缀 (xgb 或 lr)')
+    parser.add_argument('--model-suffix', type=str, default='1h',
+                        help='模型文件后缀 / 周期 (1h 或 h4 或 daily)')
     parser.add_argument('--max-position-usdt', type=float, default=None,
                         help='单笔最大仓位名义价值（USDT），防止大账户开仓过大')
     parser.add_argument('--min-balance', type=float, default=50.0,
                         help='账户最小可用余额，低于此值跳过下单（默认50 USDT）')
     args = parser.parse_args()
 
-    global MAX_POSITION_USDT, MIN_BALANCE
+    global MAX_POSITION_USDT, MIN_BALANCE, MODEL_PREFIX, MODEL_SUFFIX
     MAX_POSITION_USDT = args.max_position_usdt
     MIN_BALANCE = args.min_balance
+    MODEL_PREFIX = args.model_prefix
+    MODEL_SUFFIX = args.model_suffix
+
+    print(f"[配置] 使用模型: {MODEL_PREFIX}_*_{MODEL_SUFFIX}_model.pkl")
+    print(f"[配置] 信号阈值: {args.threshold}, 干跑: {args.dry_run or not args.live}")
 
     threshold = args.threshold
     offline = args.offline
@@ -2002,6 +2118,23 @@ def main():
         init_okx_leverage(account, td_mode=RC['td_mode'])
         # 初始化交易记录器
         init_trade_recorder()
+        # 启动私有 WebSocket，用实际成交价/手续费修正交易记录
+        global _private_ws_feed
+        if not offline:
+            _private_ws_feed = OKXPrivateWSFeed(
+                api_key=api_key,
+                secret=api_secret,
+                passphrase=passphrase,
+                inst_id=INST_ID,
+                simulated=(not args.live),
+                proxy=proxy,
+                on_order_fill=_on_order_fill,
+            )
+            if _private_ws_feed.start():
+                if _private_ws_feed.wait_for_connection(timeout=15):
+                    print("[初始化] 私有 WebSocket (orders/positions) 已连接")
+                else:
+                    print("[警告] 私有 WebSocket 未能在15秒内连接，成交数据将通过 REST 兜底")
         # 诊断输出：当前可开最大数量
         max_avail = get_max_avail_size(account, RC['td_mode'])
         if max_avail:
@@ -2076,6 +2209,8 @@ def main():
     # 清理
     if ws_feed:
         ws_feed.stop()
+    if _private_ws_feed:
+        _private_ws_feed.stop()
     if dashboard_server:
         dashboard_server.shutdown()
 

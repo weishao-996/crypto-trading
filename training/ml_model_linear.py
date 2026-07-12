@@ -28,22 +28,12 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 
 from core.features import FeatureEngineer
-from config import STRATEGY_PARAMS, DATA_PREFIX, ASSET
+from config import STRATEGY_PARAMS, DATA_PREFIX, ASSET, ML_CONFIG
 from core.paths import MODEL_DIR, REPORT_DIR
-
-FORWARD_BARS_1H = 24        # 24根1H = 24小时（更宽窗口）
-FORWARD_BARS_H4 = 8         # 8根4H = 32小时
-FORWARD_BARS_DAILY = 4      # 4个交易日
-
-TAKE_PROFIT_PCT_1H = 0.015  # 1H级别止盈1.5%（更低目标）
-MAX_DRAWDOWN_PCT_1H = 0.04  # 1H级别回撤容忍4%（更宽松）
-
-TAKE_PROFIT_PCT_H4 = 0.04   # 4H级别止盈4%
-MAX_DRAWDOWN_PCT_H4 = 0.06  # 4H级别回撤容忍6%
 
 TEST_SIZE = 0.2
 RANDOM_STATE = 42
-BASE_TIMEFRAME = '1h'  # 可改为 '1h'
+BASE_TIMEFRAME = '1h'  # 可改为 'h4' 或 'daily'
 
 
 def ensure_dirs():
@@ -92,26 +82,21 @@ def build_dataset(weekly_df, daily_df, h4_df, base_timeframe=BASE_TIMEFRAME):
 
     print("[2/4] 生成标签...")
     if base_timeframe == '1h':
-        forward_bars = FORWARD_BARS_1H
-        take_profit = TAKE_PROFIT_PCT_1H
-        max_drawdown = MAX_DRAWDOWN_PCT_1H
         label_df = h4_df  # 1H数据
     elif base_timeframe == 'daily':
-        forward_bars = FORWARD_BARS_DAILY
-        take_profit = TAKE_PROFIT_PCT_H4  # 日线用更宽松的参数
-        max_drawdown = MAX_DRAWDOWN_PCT_H4
         label_df = daily_df
     else:
-        forward_bars = FORWARD_BARS_H4
-        take_profit = TAKE_PROFIT_PCT_H4
-        max_drawdown = MAX_DRAWDOWN_PCT_H4
         label_df = h4_df
 
+    forward_bars = ML_CONFIG['forward_bars'][base_timeframe]
     labeled = FeatureEngineer.generate_labels(
         label_df,
         forward_bars=forward_bars,
-        take_profit_pct=take_profit,
-        max_drawdown_pct=max_drawdown,
+        take_profit_pct=ML_CONFIG['take_profit_pct'],
+        stop_loss_pct=ML_CONFIG['stop_loss_pct'],
+        trailing_activation=ML_CONFIG['trailing_activation'],
+        trailing_stop_pct=ML_CONFIG['trailing_stop_pct'],
+        use_trailing_stop=ML_CONFIG['use_trailing_stop_in_labels'],
         base_timeframe=base_timeframe
     )
 
@@ -223,25 +208,15 @@ def train_both_models():
     train_df, test_df = time_series_split(dataset, test_size=TEST_SIZE)
     print(f"[Split] Train: {len(train_df)}, Test: {len(test_df)}")
 
-    if BASE_TIMEFRAME == '1h':
-        fwd = FORWARD_BARS_1H
-        tp = TAKE_PROFIT_PCT_1H
-        dd = MAX_DRAWDOWN_PCT_1H
-    elif BASE_TIMEFRAME == 'daily':
-        fwd = FORWARD_BARS_DAILY
-        tp = TAKE_PROFIT_PCT_H4
-        dd = MAX_DRAWDOWN_PCT_H4
-    else:
-        fwd = FORWARD_BARS_H4
-        tp = TAKE_PROFIT_PCT_H4
-        dd = MAX_DRAWDOWN_PCT_H4
-
     report = {
         'training_time': datetime.now().isoformat(),
         'base_timeframe': BASE_TIMEFRAME,
-        'forward_bars': fwd,
-        'take_profit_pct': tp,
-        'max_drawdown_pct': dd,
+        'forward_bars': ML_CONFIG['forward_bars'][BASE_TIMEFRAME],
+        'take_profit_pct': ML_CONFIG['take_profit_pct'],
+        'stop_loss_pct': ML_CONFIG['stop_loss_pct'],
+        'trailing_activation': ML_CONFIG['trailing_activation'],
+        'trailing_stop_pct': ML_CONFIG['trailing_stop_pct'],
+        'use_trailing_stop_in_labels': ML_CONFIG['use_trailing_stop_in_labels'],
         'feature_count': len(feature_cols),
         'features': feature_cols,
         'model_type': 'LogisticRegression(C=0.05, L2)',
