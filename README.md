@@ -165,6 +165,8 @@ cd ~/workspace/crypto-trading
 | 参数 | 说明 |
 |------|------|
 | `ASSET` | 交易标的，如 `'ETH'`、`'BTC'` |
+
+
 | `RISK_CONFIG['max_position_pct']` | 单笔仓位占本金比例 |
 | `RISK_CONFIG['leverage']` | 合约杠杆倍数 |
 | `RISK_CONFIG['stop_loss_pct']` | 固定止损百分比 |

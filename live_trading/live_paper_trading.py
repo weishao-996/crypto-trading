@@ -916,18 +916,52 @@ def get_realtime_price(market: Optional[MarketAPI]) -> Optional[float]:
 
 # 交易执行 -----------------------------------------------------------------
 def get_okx_position(account: AccountAPI) -> Optional[Dict]:
+    """获取当前持仓，优先从私有 WebSocket 缓存读取，否则 REST 兜底。"""
+    # 1. 优先从私有 WebSocket 缓存读取（positions 频道已订阅）
+    global _private_ws_feed
+    if _private_ws_feed and _private_ws_feed.is_connected():
+        cached = _private_ws_feed.get_latest_position()
+        if cached is not None:
+            pos_amt = float(cached.get('pos', 0))
+            if pos_amt != 0:
+                return cached
+            return None
+
+    # 2. WebSocket 未连接或暂无缓存时，REST 兜底
     try:
         resp = account.get_positions(instId=INST_ID)
         if resp.get('code') != '0':
-            print(f"[交易] 获取持仓失败: {resp}")
+            _throttled_warning(f"[交易] 获取持仓失败: {resp}")
             return None
         for pos in resp.get('data', []):
             if float(pos.get('pos', 0)) != 0:
                 return pos
         return None
     except Exception as e:
-        print(f"[交易] 警告：无法获取持仓: {e}")
+        _throttled_warning(f"[交易] 警告：无法获取持仓: {e}")
         return None
+
+
+# 用于抑制高频重复警告
+_last_warning_msg: Optional[str] = None
+_last_warning_time: float = 0.0
+_warning_count: int = 0
+_WARNING_COOLDOWN_SECONDS = 60.0
+
+
+def _throttled_warning(msg: str):
+    """抑制高频重复警告，同一消息 60 秒内只打印一次，并显示累计次数"""
+    global _last_warning_msg, _last_warning_time, _warning_count
+    now = time.time()
+    if msg == _last_warning_msg and now - _last_warning_time < _WARNING_COOLDOWN_SECONDS:
+        _warning_count += 1
+        return
+    if _warning_count > 0 and _last_warning_msg:
+        print(f"[交易] 上述警告在过去 {int(now - _last_warning_time)} 秒内累计 {_warning_count} 次")
+    print(msg)
+    _last_warning_msg = msg
+    _last_warning_time = now
+    _warning_count = 1
 
 
 def detect_account_position_mode(account: AccountAPI) -> Optional[str]:
@@ -2043,8 +2077,9 @@ def main():
     parser.add_argument('--interval', type=int, default=3600, help='策略检测间隔秒数（默认3600=1小时）')
     parser.add_argument('--monitor-interval', type=int, default=1, help='移动止盈检查间隔秒数（默认1秒）')
     parser.add_argument('--threshold', type=float, default=PROB_THRESHOLD, help='信号概率阈值')
-    parser.add_argument('--dry-run', action='store_true', help='强制干跑模式')
-    parser.add_argument('--live', action='store_true', help='启用自动交易')
+    parser.add_argument('--dry-run', action='store_true', help='强制干跑模式（仅输出信号，不下单）')
+    parser.add_argument('--live', action='store_true', help='实盘环境自动交易（使用实盘 API Key）')
+    parser.add_argument('--demo', action='store_true', help='演示环境自动交易（使用模拟盘 API Key，会真实下单到演示环境）')
     parser.add_argument('--offline', action='store_true', help='离线模式')
     parser.add_argument('--proxy', type=str, default=None, help='HTTP代理，如 http://127.0.0.1:7892')
     parser.add_argument('--ws-channel', type=str, default='candle1m', help='WebSocket K线频道 (candle1m/candle1s/candle5m)')
@@ -2055,6 +2090,8 @@ def main():
                         help='模型文件前缀 (xgb 或 lr)')
     parser.add_argument('--model-suffix', type=str, default='1h',
                         help='模型文件后缀 / 周期 (1h 或 h4 或 daily)')
+    parser.add_argument('--no-private-ws', action='store_true',
+                        help='禁用私有 WebSocket（orders/positions），改用 REST 兜底获取成交信息')
     parser.add_argument('--max-position-usdt', type=float, default=None,
                         help='单笔最大仓位名义价值（USDT），防止大账户开仓过大')
     parser.add_argument('--min-balance', type=float, default=50.0,
@@ -2068,20 +2105,31 @@ def main():
     MODEL_SUFFIX = args.model_suffix
 
     print(f"[配置] 使用模型: {MODEL_PREFIX}_*_{MODEL_SUFFIX}_model.pkl")
-    print(f"[配置] 信号阈值: {args.threshold}, 干跑: {args.dry_run or not args.live}")
+    print(f"[配置] 信号阈值: {args.threshold}")
 
     threshold = args.threshold
     offline = args.offline
-    dry_run = DRY_RUN_DEFAULT
 
-    if args.live:
+    # 环境选择：--live=实盘，--demo=演示环境真实下单，默认/--dry-run=演示环境干跑
+    use_demo = not args.live
+    dry_run = not (args.live or args.demo)
+    flag = '1' if use_demo else '0'
+    env_name = '演示/模拟盘' if use_demo else '实盘'
+
+    if args.live and args.demo:
+        print("[警告] 同时指定 --live 和 --demo，以 --live（实盘）为准")
+        use_demo = False
         dry_run = False
+        flag = '0'
+        env_name = '实盘'
+
+    if dry_run:
+        print(f"[配置] 运行模式: {env_name} 干跑（仅输出信号，不下单）")
+    else:
         print("\n" + "!"*60)
-        print("!!! 实盘交易模式已启用 !!!")
+        print(f"!!! {env_name}自动交易已启用 !!!")
         print("!!! 订单将被发送至交易所 !!!")
         print("!"*60 + "\n")
-    elif args.dry_run:
-        dry_run = True
 
     # 读取API凭证
     api_key = os.getenv('OKX_API_KEY', '')
@@ -2090,7 +2138,7 @@ def main():
     proxy = args.proxy or os.getenv('OKX_PROXY') or os.getenv('HTTP_PROXY') or os.getenv('http_proxy')
 
     # 初始化 OKX SDK
-    market = MarketAPI(proxy=proxy) if not offline else None
+    market = MarketAPI(flag=flag, proxy=proxy) if not offline else None
     account = None
     trade = None
 
@@ -2104,14 +2152,14 @@ def main():
             print(f"[初始化] 设置超时失败: {e}")
 
     if api_key and api_secret and passphrase:
-        account = AccountAPI(api_key, api_secret, passphrase, flag='1', proxy=proxy)
-        trade = TradeAPI(api_key, api_secret, passphrase, flag='1', proxy=proxy)
+        account = AccountAPI(api_key, api_secret, passphrase, flag=flag, proxy=proxy)
+        trade = TradeAPI(api_key, api_secret, passphrase, flag=flag, proxy=proxy)
         # 增加读写超时，避免大订单或网络波动时超时
         _set_client_timeout(account, 30.0)
         _set_client_timeout(trade, 30.0)
         if market:
             _set_client_timeout(market, 15.0)
-        print("[初始化] OKX API 凭证已加载 (模拟盘)")
+        print(f"[初始化] OKX API 凭证已加载 ({env_name})")
         # 检测账户持仓模式（单向/双向），决定下单是否传 posSide
         detect_account_position_mode(account)
         # 初始化杠杆（逐仓/全仓），否则下单可能报 51008 保证金不足
@@ -2120,13 +2168,13 @@ def main():
         init_trade_recorder()
         # 启动私有 WebSocket，用实际成交价/手续费修正交易记录
         global _private_ws_feed
-        if not offline:
+        if not offline and not dry_run and not args.no_private_ws:
             _private_ws_feed = OKXPrivateWSFeed(
                 api_key=api_key,
                 secret=api_secret,
                 passphrase=passphrase,
                 inst_id=INST_ID,
-                simulated=(not args.live),
+                simulated=use_demo,
                 proxy=proxy,
                 on_order_fill=_on_order_fill,
             )
@@ -2135,6 +2183,10 @@ def main():
                     print("[初始化] 私有 WebSocket (orders/positions) 已连接")
                 else:
                     print("[警告] 私有 WebSocket 未能在15秒内连接，成交数据将通过 REST 兜底")
+        elif dry_run:
+            print("[初始化] 干跑模式：跳过私有 WebSocket（无真实订单）")
+        elif args.no_private_ws:
+            print("[初始化] 已禁用私有 WebSocket，成交数据通过 REST 兜底")
         # 诊断输出：当前可开最大数量
         max_avail = get_max_avail_size(account, RC['td_mode'])
         if max_avail:
@@ -2169,7 +2221,7 @@ def main():
         ws_feed = OKXOfficialWSFeed(
             inst_id=INST_ID,
             channel=args.ws_channel,
-            simulated=(not args.live)  # live模式用实盘WS，否则模拟盘
+            simulated=use_demo  # demo/live 环境一致
         )
         ws_feed.start()
         print(f"[初始化] 等待 WebSocket 价格推送 (频道: {args.ws_channel})...")

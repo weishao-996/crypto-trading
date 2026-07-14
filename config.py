@@ -89,8 +89,8 @@ RISK_CONFIG = {
     'td_mode': 'isolated',         # 保证金模式：isolated(逐仓) / cross(全仓)
                                    # 注意：acctLv=2 仅支持 isolated，acctLv>=3 才支持 cross
     'pos_mode': 'net_mode',        # 持仓模式：'auto' 自动检测 | 'net_mode' 单向 | 'long_short_mode' 双向
-    'trend_adx_threshold': 25.0,   # 趋势开仓最小 ADX（与概率条件满足其一即可）
-    'trend_prob_threshold': 0.85,  # 趋势开仓最小信号概率（与 ADX 条件满足其一即可）
+    'trend_adx_threshold': -1.0,   # 趋势开仓最小 ADX（与概率条件满足其一即可）；-1 表示关闭该条件
+    'trend_prob_threshold': 2.0,   # 趋势开仓最小信号概率（与 ADX 条件满足其一即可）；2.0 表示关闭该条件
     'reverse_close_prob_threshold': 0.90,  # 反向信号平仓的最小概率（避免频繁反向平仓）
     'min_hold_minutes': 30,        # 最小持仓时间（分钟），低于此时间忽略反向信号平仓
     'ema_filter_enabled': True,    # 是否启用 EMA 趋势过滤
@@ -106,7 +106,7 @@ RISK_CONFIG = {
 
 # ========== Grid Trading Configuration ==========
 GRID_CONFIG = {
-    'enabled': True,               # 是否启用网格切换
+    'enabled': False,              # 是否启用网格切换
     'range_pct': 0.02,             # 网格区间半宽（±2%），动态模式下作为基准值
     'use_dynamic_range': True,     # 是否根据ATR动态调整区间
     'range_min_pct': 0.008,        # 动态区间下限（±0.8%）
