@@ -815,28 +815,56 @@ class OKXOfficialWSFeed:
             print(f"[WS] 回调处理错误: {e}")
 
     async def _run_ws(self):
-        """协程：启动 SDK 连接并订阅"""
+        """协程：启动 SDK 连接并订阅，带自动重连"""
         url = (
             "wss://wspap.okx.com:8443/ws/v5/business?brokerId=9999"
             if self.simulated else
             "wss://ws.okx.com:8443/ws/v5/business"
         )
-        self.ws = WsPublicAsync(url=url)
-        await self.ws.start()
 
-        args = [{"channel": self.channel, "instId": self.inst_id}]
-        await self.ws.subscribe(args, callback=self._on_message)
-        print(f"[WS] 已订阅 {self.channel} {self.inst_id}")
+        reconnect_delay = 1.0
+        max_reconnect_delay = 30.0
 
-        # 保持连接，直到外部请求停止
         while self._running:
-            await asyncio.sleep(1)
+            try:
+                self.ws = WsPublicAsync(url=url)
+                await self.ws.start()
 
-        # 优雅关闭：停止 consume 任务并关闭 websocket
-        try:
-            await self.ws.stop()
-        except Exception as e:
-            print(f"[WS] 关闭连接时出错: {e}")
+                args = [{"channel": self.channel, "instId": self.inst_id}]
+                await self.ws.subscribe(args, callback=self._on_message)
+                print(f"[WS] 已订阅 {self.channel} {self.inst_id}")
+
+                # 连接成功后重置退避
+                reconnect_delay = 1.0
+
+                # 保持连接，直到外部请求停止或连接异常
+                while self._running:
+                    # 检查连接活性：如果超过 10 秒没有收到任何消息，尝试 ping/探测
+                    with _ws_lock:
+                        last_update = _ws_price_state.get('last_update_ts', 0)
+                    if time.time() - last_update > 15:
+                        # 没有新数据超过 15 秒，可能已静默断开
+                        print("[WS] 超过15秒无数据推送，准备重连...")
+                        break
+                    await asyncio.sleep(5)
+
+                try:
+                    await self.ws.stop()
+                except Exception as e:
+                    print(f"[WS] 关闭连接时出错: {e}")
+
+            except Exception as e:
+                print(f"[WS] 连接异常，{reconnect_delay:.0f}秒后重连: {e}")
+
+            if not self._running:
+                break
+
+            with _ws_lock:
+                _ws_price_state['connected'] = False
+
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(reconnect_delay * 2, max_reconnect_delay)
+            print(f"[WS] 正在重新连接...")
 
     def _start_loop(self):
         """线程入口：创建并运行事件循环"""
@@ -910,7 +938,7 @@ def get_realtime_price(market: Optional[MarketAPI]) -> Optional[float]:
             if resp.get('code') == '0':
                 return float(resp['data'][0]['last'])
         except Exception as e:
-            print(f"[价格] REST 降级获取失败: {e}")
+            _throttled_warning(f"[价格] REST 降级获取失败: {e}")
     return None
 
 
@@ -1785,20 +1813,28 @@ def run_monitor_loop(market: MarketAPI, account: Optional[AccountAPI], trade: Op
                     print(f"[监控] 策略执行异常: {e}")
                     _record_error(str(e))
 
-            # 4. WebSocket 健康检查（每30秒）
-            ws_health_check_counter += 1
-            if ws_feed and ws_health_check_counter >= 30:
+            # 4. WebSocket 健康检查（每10秒）
+            ws_health_check_counter += monitor_interval
+            if ws_feed and ws_health_check_counter >= 10:
                 ws_health_check_counter = 0
                 with _ws_lock:
                     connected = _ws_price_state['connected']
                     last_update = _ws_price_state['last_update_ts']
-                if not connected or (last_update and time.time() - last_update > 60):
-                    print("[监控] WebSocket 连接异常，尝试重连...")
-                    ws_feed.stop()
-                    time.sleep(2)
-                    ws_feed.start()
-                    if ws_feed.wait_for_price(timeout=15):
-                        print("[监控] WebSocket 重连成功")
+                now_ts = time.time()
+                # 无更新超过30秒认为异常；内部 _run_ws 已会自动重连，这里作为兜底
+                if not connected or (last_update and now_ts - last_update > 30):
+                    stale_secs = int(now_ts - last_update) if last_update else 'N/A'
+                    print(f"[监控] WebSocket 价格 stale {stale_secs}s，尝试外部重连...")
+                    try:
+                        ws_feed.stop()
+                        time.sleep(1)
+                        ws_feed.start()
+                        if ws_feed.wait_for_price(timeout=15):
+                            print("[监控] WebSocket 外部重连成功")
+                        else:
+                            print("[监控] WebSocket 外部重连未就绪，依赖内部自动重连")
+                    except Exception as e:
+                        print(f"[监控] WebSocket 外部重连异常: {e}")
                     else:
                         print("[监控] WebSocket 重连失败，继续使用 REST 降级")
 

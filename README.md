@@ -92,9 +92,45 @@ python -m live_trading.live_paper_trading --loop --proxy http://127.0.0.1:7892 -
 
 ## Mac 一键部署
 
-项目已提供 `setup.sh` 和 `start.sh`，在 MacBook 上打开终端即可一键拉取并运行。
+项目已提供 `setup.sh` 和 `start.sh`，在 MacBook 上打开终端即可一键安装并运行。
 
-### 1. 一键安装
+### 方式一：本地压缩包部署（推荐，包含预训练模型和数据）
+
+在当前机器生成部署包：
+
+```bash
+./package.sh
+```
+
+会在 `dist/` 目录生成类似 `crypto-trading-mac-20260715_010501.tar.gz` 的文件。
+
+将压缩包复制到目标 Mac，然后在目标 Mac 上解压并部署：
+
+```bash
+tar -xzf crypto-trading-mac-20260715_010501.tar.gz
+cd crypto-trading
+./setup.sh
+```
+
+配置 API 密钥：
+
+```bash
+nano .env
+```
+
+运行：
+
+```bash
+./start.sh              # 干跑模式（默认， safest，只出信号不下单）
+./start.sh demo         # OKX 演示环境自动交易
+./start.sh live         # OKX 实盘自动交易（谨慎）
+./start.sh loop         # 演示环境持续循环监控
+./start.sh loop-live    # 实盘持续循环监控（谨慎）
+./start.sh backtest     # 回测
+./start.sh train        # 重新训练模型
+```
+
+### 方式二：从 GitHub 拉取
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/weishao-996/crypto-trading/main/setup.sh | bash
@@ -108,65 +144,39 @@ cd ~/workspace/crypto-trading
 ./setup.sh
 ```
 
-`setup.sh` 会自动完成：
-- 克隆仓库到 `~/workspace/crypto-trading`
-- 创建 Python 虚拟环境 `.venv`
-- 安装 `requirements.txt` 依赖
-- 生成 `.env` 模板文件
+### 模型选择
 
-### 2. 配置 OKX 模拟盘 API
-
-`setup.sh` 已经自动从 `.env.example` 复制了一份 `.env` 文件。`.env` 是隐藏文件，在 Finder 中默认看不到，建议用终端编辑：
+通过环境变量选择模型：
 
 ```bash
-cd ~/workspace/crypto-trading
-nano .env
+MODEL_PREFIX=xgb MODEL_SUFFIX=1h ./start.sh demo
 ```
 
-填入你的 OKX 模拟盘 API 密钥：
+| 环境变量 | 可选值 | 默认值 | 说明 |
+|---|---|---|---|
+| `MODEL_PREFIX` | `xgb`, `lr` | `xgb` | 模型类型 |
+| `MODEL_SUFFIX` | `1h`, `h4`, `daily` | `1h` | 模型周期 |
+| `THRESHOLD` | 0~1 | `0.65` | 信号概率阈值 |
 
-```env
-OKX_API_KEY=你的Key
-OKX_SECRET=你的Secret
-OKX_PASSPHRASE=你的Passphrase
-OKX_PROXY=http://127.0.0.1:7890  # 如果需要代理
-```
+### 运行模式
 
-保存：`Ctrl+O` 回车，退出：`Ctrl+X`。
-
-> 如果 `setup.sh` 没有生成 `.env`，手动复制：
-> ```bash
-> cp .env.example .env
-> nano .env
-> ```
-
-### 3. 一键运行
-
-```bash
-cd ~/workspace/crypto-trading
-
-# 干跑模式（默认， safest，只出信号不下单）
-./start.sh
-
-# OKX 模拟盘自动交易
-./start.sh paper
-
-# 持续循环监控
-./start.sh loop
-
-# 回测
-./start.sh backtest
-```
+| 命令 | 说明 |
+|---|---|
+| `./start.sh` | 干跑，输出信号，不下单 |
+| `./start.sh demo` | 演示环境真实下单 |
+| `./start.sh live` | 实盘真实下单 |
+| `./start.sh loop` | 演示环境循环监控 |
+| `./start.sh loop-live` | 实盘循环监控 |
+| `./start.sh backtest` | 回测 |
+| `./start.sh train` | 训练模型 |
 
 ## 配置说明
 
 主要配置在 `config.py`：
 
 | 参数 | 说明 |
-|------|------|
+|---|---|
 | `ASSET` | 交易标的，如 `'ETH'`、`'BTC'` |
-
-
 | `RISK_CONFIG['max_position_pct']` | 单笔仓位占本金比例 |
 | `RISK_CONFIG['leverage']` | 合约杠杆倍数 |
 | `RISK_CONFIG['stop_loss_pct']` | 固定止损百分比 |
