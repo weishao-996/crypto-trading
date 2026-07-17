@@ -943,19 +943,13 @@ def get_realtime_price(market: Optional[MarketAPI]) -> Optional[float]:
 
 
 # 交易执行 -----------------------------------------------------------------
-def get_okx_position(account: AccountAPI) -> Optional[Dict]:
-    """获取当前持仓，优先从私有 WebSocket 缓存读取，否则 REST 兜底。"""
-    # 1. 优先从私有 WebSocket 缓存读取（positions 频道已订阅）
-    global _private_ws_feed
-    if _private_ws_feed and _private_ws_feed.is_connected():
-        cached = _private_ws_feed.get_latest_position()
-        if cached is not None:
-            pos_amt = float(cached.get('pos', 0))
-            if pos_amt != 0:
-                return cached
-            return None
+# WebSocket 持仓缓存最大有效期（秒）。positions 频道在持仓存在时通常定期推送快照，
+# 若超过此时间未更新，则视为缓存可能过期，使用 REST 兜底验证。
+_WS_POSITION_CACHE_TTL = 60.0
 
-    # 2. WebSocket 未连接或暂无缓存时，REST 兜底
+
+def _fetch_position_from_rest(account: AccountAPI) -> Optional[Dict]:
+    """通过 OKX REST API 获取当前非零持仓"""
     try:
         resp = account.get_positions(instId=INST_ID)
         if resp.get('code') != '0':
@@ -968,6 +962,35 @@ def get_okx_position(account: AccountAPI) -> Optional[Dict]:
     except Exception as e:
         _throttled_warning(f"[交易] 警告：无法获取持仓: {e}")
         return None
+
+
+def get_okx_position(account: AccountAPI) -> Optional[Dict]:
+    """获取当前持仓，优先从私有 WebSocket 缓存读取，缓存过期则 REST 兜底并修正缓存。"""
+    global _private_ws_feed
+    now = time.time()
+
+    # 1. 优先从私有 WebSocket 缓存读取（positions 频道已订阅）
+    if _private_ws_feed and _private_ws_feed.is_connected():
+        cached = _private_ws_feed.get_latest_position()
+        if cached is not None:
+            pos_amt = float(cached.get('pos', 0))
+            cache_age = now - float(cached.get('_ts', 0))
+
+            # 缓存仍新鲜：直接返回/判定无持仓
+            if cache_age <= _WS_POSITION_CACHE_TTL:
+                return cached if pos_amt != 0 else None
+
+            # 缓存过期：用 REST 验证，若 REST 已无持仓则清空 WebSocket 脏缓存
+            rest_pos = _fetch_position_from_rest(account)
+            if rest_pos is None and pos_amt != 0:
+                _private_ws_feed.clear_position_cache()
+                print("[持仓] WebSocket 缓存过期，REST 验证当前无持仓，已清空脏缓存")
+            elif rest_pos is not None:
+                print(f"[持仓] WebSocket 缓存过期，REST 验证当前持仓: {rest_pos.get('pos')} @ {rest_pos.get('avgPx')}")
+            return rest_pos
+
+    # 2. WebSocket 未连接或暂无缓存时，REST 兜底
+    return _fetch_position_from_rest(account)
 
 
 # 用于抑制高频重复警告

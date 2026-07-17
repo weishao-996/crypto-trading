@@ -80,6 +80,11 @@ class OKXPrivateWSFeed:
         with self._lock:
             return self._latest_position.copy() if self._latest_position else None
 
+    def clear_position_cache(self):
+        """清空持仓缓存，通常在 REST 验证发现 WebSocket 缓存已过期时调用"""
+        with self._lock:
+            self._latest_position = None
+
     def get_order_summary(self, order_id: str) -> Optional[Dict]:
         """获取某个订单的累计成交摘要（深拷贝）"""
         with self._lock:
@@ -218,6 +223,8 @@ class OKXPrivateWSFeed:
             inst_id = pos.get('instId', '')
             if inst_id and inst_id != self.inst_id:
                 continue
+            # 给缓存打时间戳，供上层判断新鲜度
+            pos['_ts'] = time.time()
             with self._lock:
                 self._latest_position = pos
             if self.on_position_update:
@@ -319,6 +326,8 @@ class OKXPrivateWSFeed:
         finally:
             with self._lock:
                 self._connected = False
+                # 连接退出时清空缓存，避免重连后使用旧数据
+                self._latest_position = None
             try:
                 pending = asyncio.all_tasks(self._loop)
                 for task in pending:
@@ -342,6 +351,10 @@ class OKXPrivateWSFeed:
 
         self._running = True
         self._connected_event.clear()
+        # 每次启动/重连时清空旧缓存，等待新的 positions snapshot
+        with self._lock:
+            self._latest_position = None
+            self._order_fills.clear()
         self._thread = threading.Thread(
             target=self._start_loop,
             daemon=True,
